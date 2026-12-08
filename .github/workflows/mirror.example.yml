@@ -1,0 +1,79 @@
+name: Mirror (Optional Example)
+
+# Optional one-way read-only mirror of main to Google Drive via rclone.
+# Disabled by default (`if: false`) and manual-only (`workflow_dispatch`) so CI requires no secrets.
+# To enable:
+#   1. Copy this file to .github/workflows/mirror.yml (or edit this file).
+#   2. Add `push: branches: [main]` if you want automatic mirroring on merge.
+#   3. Configure repository secrets `RCLONE_CONFIG` and `GDRIVE_FOLDER_ID`.
+#   4. Remove `if: false` below.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: drive-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Validate required secrets
+        env:
+          RCLONE_CONFIG_CONTENT: ${{ secrets.RCLONE_CONFIG }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+        run: |
+          missing=()
+          if [ -z "${RCLONE_CONFIG_CONTENT//[[:space:]]/}" ]; then
+            missing+=("RCLONE_CONFIG")
+          fi
+          if [ -z "${GDRIVE_FOLDER_ID//[[:space:]]/}" ]; then
+            missing+=("GDRIVE_FOLDER_ID")
+          fi
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::Missing required secret(s): ${missing[*]}"
+            exit 1
+          fi
+
+      - name: Install rclone
+        run: curl -fsSL https://rclone.org/install.sh | sudo bash
+
+      - name: Write temporary rclone config
+        env:
+          RCLONE_CONFIG_CONTENT: ${{ secrets.RCLONE_CONFIG }}
+        run: |
+          config_path="${RUNNER_TEMP}/rclone.conf"
+          umask 077
+          printf '%s\n' "$RCLONE_CONFIG_CONTENT" > "$config_path"
+          chmod 600 "$config_path"
+          echo "RCLONE_CONFIG=${config_path}" >> "$GITHUB_ENV"
+
+      - name: Mirror main to remote storage
+        env:
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+        run: |
+          rclone sync . gdrive: \
+            --drive-root-folder-id "$GDRIVE_FOLDER_ID" \
+            --exclude "/.git/**" \
+            --exclude "/.github/**" \
+            --create-empty-src-dirs \
+            --checksum \
+            --delete-during \
+            --stats-one-line \
+            -v
+
+      - name: Delete temporary rclone config
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/rclone.conf"

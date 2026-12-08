@@ -1,0 +1,69 @@
+name: brain-guard
+
+# Runs brain_guard.py on pull requests (proposed mode), pushes to main (main mode),
+# and via workflow_call from proposed-pr.yml. No stored secrets; default GITHUB_TOKEN only.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_call:
+    inputs:
+      mode:
+        description: "main or proposed"
+        type: string
+        default: ""
+      ref:
+        description: "commit to check (default: the commit that triggered the run)"
+        type: string
+        default: ""
+    outputs:
+      result:
+        description: "pass or fail"
+        value: ${{ jobs.guard.outputs.result }}
+      report_b64:
+        description: "base64 markdown report (values redacted)"
+        value: ${{ jobs.guard.outputs.report_b64 }}
+
+permissions: {}
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.run.outputs.result }}
+      report_b64: ${{ steps.run.outputs.report_b64 }}
+    steps:
+      - name: Check out the candidate commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: candidate
+          ref: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the trusted guard scripts from main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: trusted
+          ref: ${{ (inputs.mode == 'proposed' || github.event_name == 'pull_request') && 'main' || github.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Run brain-guard
+        id: run
+        env:
+          MODE: ${{ inputs.mode || (github.event_name == 'pull_request' && 'proposed' || 'main') }}
+          BASE_REF: ${{ github.base_ref || 'main' }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          set +e
+          python3 trusted/.github/scripts/brain_guard.py \
+            --repo candidate --mode "$MODE" --base "origin/$BASE_REF" --branch "$BRANCH"
+          rc=$?
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+            echo "result=fail" >> "$GITHUB_OUTPUT"
+            echo "report_b64=$(printf '%s' '## brain-guard: FAIL (script error)' | base64 -w0)" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$rc"

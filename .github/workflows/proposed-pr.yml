@@ -1,0 +1,130 @@
+name: proposed-pr
+
+# Push triggers on proposed/** only. No schedule, no stored secrets, default GITHUB_TOKEN.
+# Flow: (1) regenerate TEAM.md if core/roster.md changed and fold proposed/inbox-append.md into inbox.md,
+# (2) run brain-guard (proposed mode), (3) open the PR only if the guard passed.
+# Only the repository owner merges by hand.
+on:
+  push:
+    branches: ["proposed/**"]
+
+permissions: {}
+
+concurrency:
+  group: proposed-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    if: ${{ github.event.deleted == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      head: ${{ steps.gen.outputs.head }}
+      ahead: ${{ steps.ahead.outputs.ahead }}
+      skip: ${{ steps.ahead.outputs.skip }}
+    steps:
+      - name: Check out the proposed branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: candidate
+          fetch-depth: 0
+      - name: Count commits ahead of main
+        id: ahead
+        working-directory: candidate
+        run: |
+          set -eu
+          git fetch origin main
+          ahead=$(git rev-list --count origin/main..HEAD)
+          echo "ahead=$ahead" >> "$GITHUB_OUTPUT"
+          if [ "$ahead" = "0" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "no commits ahead of main, skipping"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+      - name: Check out trusted generator from main
+        if: ${{ success() && steps.ahead.outputs.skip != 'true' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: trusted
+          ref: main
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Regenerate TEAM.md and fold inbox appends
+        id: gen
+        if: ${{ success() && steps.ahead.outputs.skip != 'true' }}
+        env:
+          BRANCH: ${{ github.ref_name }}
+        working-directory: candidate
+        run: |
+          set -eu
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -f core/roster.md ]; then
+            python3 ../trusted/.github/scripts/gen_team.py --repo .
+          fi
+          if [ -n "$(git status --porcelain -- TEAM.md)" ]; then
+            git add TEAM.md
+            git commit -m "Regenerate TEAM.md from core/roster.md"
+            git push origin "HEAD:refs/heads/$BRANCH"
+          fi
+          if [ -f proposed/inbox-append.md ]; then
+            if [ -s proposed/inbox-append.md ]; then
+              [ -n "$(tail -c1 inbox.md || true)" ] && echo >> inbox.md
+              cat proposed/inbox-append.md >> inbox.md
+              [ -n "$(tail -c1 inbox.md || true)" ] && echo >> inbox.md
+            fi
+            git rm -f proposed/inbox-append.md
+            git add inbox.md
+            if [ -n "$(git status --porcelain)" ]; then
+              git commit -m "Fold proposed/inbox-append.md into inbox.md"
+              git push origin "HEAD:refs/heads/$BRANCH"
+            fi
+          fi
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  guard:
+    needs: prepare
+    if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/brain-guard.yml
+    with:
+      mode: proposed
+      ref: ${{ needs.prepare.outputs.head }}
+
+  pr:
+    needs: [prepare, guard]
+    if: ${{ always() && needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Open the PR when the guard passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          RESULT: ${{ needs.guard.outputs.result }}
+          REPORT_B64: ${{ needs.guard.outputs.report_b64 }}
+        run: |
+          set -eu
+          printf '%s' "${REPORT_B64:-}" | base64 -d > report.md 2>/dev/null || echo "brain-guard produced no report." > report.md
+          [ -s report.md ] || echo "brain-guard produced no report." > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          if [ "$RESULT" != "pass" ]; then
+            echo "brain-guard did not pass." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          existing=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            echo "PR #$existing is already open." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            title="Proposed: ${BRANCH#proposed/}"
+            echo "Opened automatically after brain-guard passed. **Only the owner merges.**" > body.md
+            gh pr create --repo "$REPO" --base main --head "$BRANCH" --title "$title" --body-file body.md
+          fi

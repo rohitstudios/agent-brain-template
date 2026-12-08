@@ -1,0 +1,4 @@
+# Replace @your-github-handle with your GitHub username before enabling branch protection.
+* @your-github-handle
+/.github/ @your-github-handle
+/CODEOWNERS @your-github-handle
